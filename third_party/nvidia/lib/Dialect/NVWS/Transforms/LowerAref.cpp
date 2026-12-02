@@ -38,12 +38,14 @@
 #include "mlir/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
 #include "triton/Dialect/TritonGPU/Transforms/PartitionBuilder.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TargetFeatures.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -600,9 +602,30 @@ DenseSet<MMAv5OpInterface> getAsyncMMAv5Consumers(Value aref) {
         continue;
       }
 
-      for (auto consumer : getEnter->getUsers()) {
+      SmallVector<OpOperand *> worklist;
+      for (OpOperand &use : getEnter->getUses())
+        worklist.push_back(&use);
+      DenseSet<OpOperand *> visited;
+      while (!worklist.empty()) {
+        OpOperand *use = worklist.pop_back_val();
+        if (!visited.insert(use).second)
+          continue;
+        Operation *consumer = use->getOwner();
         if (auto mmav5 = dyn_cast<MMAv5OpInterface>(consumer)) {
           mmav5Ops.insert(mmav5);
+        } else if (auto yieldOp = dyn_cast<scf::YieldOp>(consumer)) {
+          if (auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp())) {
+            for (OpOperand &iterUse :
+                 forOp.getRegionIterArgs()[use->getOperandNumber()].getUses())
+              worklist.push_back(&iterUse);
+          } else if (auto ifOp = dyn_cast<scf::IfOp>(yieldOp->getParentOp())) {
+            for (OpOperand &resUse :
+                 ifOp.getResult(use->getOperandNumber()).getUses())
+              worklist.push_back(&resUse);
+          }
+        } else if (consumer->hasTrait<OpTrait::MemDescViewTrait>()) {
+          for (OpOperand &viewUse : consumer->getUses())
+            worklist.push_back(&viewUse);
         } else if (auto forOp = consumer->getParentOfType<scf::ForOp>()) {
           // Collect the MMAs themselves: the top-level users returned here are
           // their ancestors in the loop body, e.g. an scf.if around the MMA.
@@ -676,9 +699,228 @@ bool isProducerLoad(ArefCreateOp arefOp) {
   return false;
 }
 
-void multiBufferAref(const SmallVector<ArefCreateOp> &arefOps, int numStages) {
+bool isSharedMemoryAref(ArefCreateOp arefOp) {
+  if (arefOp.getOperands().empty())
+    return false;
+  for (Value opnd : arefOp.getOperands()) {
+    auto alloc = opnd.getDefiningOp<LocalAllocOp>();
+    if (!alloc || !alloc.isSharedMemoryAlloc())
+      return false;
+  }
+  return true;
+}
+
+// Returns true when `arefOp` stages a register-produced tensor into shared
+// memory inside a loop (via LocalStoreOp) for consumption by an async MMAv5 op
+// in another partition.
+bool isProducerLocalStoreForMMA(ArefCreateOp arefOp, int numStages) {
+  if (numStages <= 1 || isProducerLoad(arefOp) || !isSharedMemoryAref(arefOp))
+    return false;
+  // Preserve any aref that was already multi-buffered upstream.
+  if (getArefDepth(cast<MemDescType>(arefOp.getOperand(0).getType())) > 1)
+    return false;
+
+  bool hasInLoopLocalStore = false;
+  for (Operation *user : arefOp.getResult().getUsers()) {
+    auto putOp = dyn_cast<ArefPutEnterOp>(user);
+    if (!putOp)
+      continue;
+    auto loop = putOp->getParentOfType<LoopLikeOpInterface>();
+    if (!loop)
+      continue;
+    if (auto forOp = dyn_cast<scf::ForOp>(loop.getOperation())) {
+      if (getNumStagesOrDefault(forOp, numStages) <= 1)
+        return false;
+    }
+    for (Value buf : putOp.getBuffers()) {
+      if (llvm::any_of(buf.getUsers(),
+                       [](Operation *u) { return isa<LocalStoreOp>(u); })) {
+        hasInLoopLocalStore = true;
+      }
+    }
+  }
+  if (!hasInLoopLocalStore)
+    return false;
+
+  return !getAsyncMMAv5Consumers(arefOp.getResult()).empty();
+}
+
+// Returns the actual shared memory allocation size in bytes for `memDescTy`,
+// matching AllocationAnalysis::getExplicitValueSize.
+size_t getMemDescAllocBytes(MemDescType memDescTy) {
+  int64_t numElems = triton::gpu::getAllocationElems(memDescTy.getEncoding(),
+                                                     memDescTy.getAllocShape());
+  if (auto padded = triton::gpu::getPaddedEncoding(memDescTy.getEncoding()))
+    numElems = padded.getPaddedSize({numElems});
+  return static_cast<size_t>(
+      numElems * getIntOrFloatOrPtrBitWidth(memDescTy.getElementType()) / 8);
+}
+
+// Returns the exact shared memory bytes for `arefOp` at `depth` stages,
+// including all buffers and the 2 mbarrier slots (empty + full) per stage.
+size_t getArefTotalBytes(ArefCreateOp arefOp, int depth) {
+  size_t bytes = 0;
+  for (Value opnd : arefOp.getOperands()) {
+    auto bufTy = cast<MemDescType>(opnd.getType());
+    auto resizedTy = getMultiBufferedType(
+        getBufferViewType(bufTy, /*mutableMemory=*/true), depth);
+    bytes += getMemDescAllocBytes(resizedTy);
+  }
+  // Account for emptyMbars and fullMbars (8 bytes each per stage).
+  bytes += 16 * static_cast<size_t>(depth);
+  return bytes;
+}
+
+// Returns the producer partition ID of `arefOp` if unique, else std::nullopt.
+std::optional<int> getSingleProducerPartition(ArefCreateOp arefOp) {
+  std::optional<int> partition;
+  for (Operation *user : arefOp.getResult().getUsers()) {
+    auto putOp = dyn_cast<ArefPutEnterOp>(user);
+    if (!putOp || !hasPartition(putOp))
+      continue;
+    auto ids = getPartitionIds(putOp);
+    if (ids.size() != 1)
+      return std::nullopt;
+    if (partition && *partition != ids.front())
+      return std::nullopt;
+    partition = ids.front();
+  }
+  return partition;
+}
+
+// Returns the enclosing loop of `arefOp`'s put-enter ops if unique.
+Operation *getSingleProducerLoop(ArefCreateOp arefOp) {
+  Operation *enclosingLoop = nullptr;
+  for (Operation *user : arefOp.getResult().getUsers()) {
+    auto putOp = dyn_cast<ArefPutEnterOp>(user);
+    if (!putOp)
+      continue;
+    auto loop = putOp->getParentOfType<LoopLikeOpInterface>();
+    if (!loop)
+      return nullptr;
+    if (enclosingLoop && enclosingLoop != loop.getOperation())
+      return nullptr;
+    enclosingLoop = loop.getOperation();
+  }
+  return enclosingLoop;
+}
+
+// Updates `minDepth` from the loop.stage span of a token-paired enter/exit op.
+// Returns false if enter/exit are not in the same block or have incompatible
+// stage annotations.
+bool updateMinDonorDepth(Operation *enterOp, Operation *exitOp, int &minDepth) {
+  if (!enterOp || enterOp->getBlock() != exitOp->getBlock())
+    return false;
+  auto enterStage =
+      enterOp->getAttrOfType<IntegerAttr>(triton::kLoopStageAttrName);
+  auto exitStage =
+      exitOp->getAttrOfType<IntegerAttr>(triton::kLoopStageAttrName);
+  if (bool(enterStage) != bool(exitStage))
+    return false;
+  if (enterStage) {
+    int64_t span = exitStage.getInt() - enterStage.getInt();
+    if (span < 0)
+      return false;
+    minDepth = std::max<int>(minDepth, static_cast<int>(span) + 1);
+  }
+  return true;
+}
+
+// Returns the minimum deadlock-free pipeline depth when `tmaAref` is a
+// TMA-loaded shared-memory aref whose only consumer is a single-use
+// LocalLoadOp (AsyncOp::NONE) in one of `targetPartitions` directly inside
+// `targetLoop`, or std::nullopt if `tmaAref` is ineligible to donate stages.
+// Because InsertAref places the empty barrier release immediately after a
+// single-use LocalLoadOp into registers (before compute and MMA), trading
+// excess pipeline slots above the enter/exit loop.stage span to double-buffer
+// a downstream register-produced MMA operand in the same loop preserves
+// overlap without deadlock when shared memory is tight.
+std::optional<int>
+getLocalLoadOnlyTmaMinDepth(ArefCreateOp tmaAref,
+                            const DenseSet<int> &targetPartitions,
+                            Operation *targetLoop) {
+  if (!isProducerLoad(tmaAref) || !isSharedMemoryAref(tmaAref))
+    return std::nullopt;
+  if (getSingleProducerLoop(tmaAref) != targetLoop)
+    return std::nullopt;
+  if (!getAsyncMMAv5Consumers(tmaAref.getResult()).empty())
+    return std::nullopt;
+
+  bool hasGetEnter = false;
+  bool hasGetExit = false;
+  int minDepth = 1;
+  for (Operation *user : tmaAref.getResult().getUsers()) {
+    if (isa<ArefBufferOp>(user))
+      return std::nullopt;
+    if (auto putEnter = dyn_cast<ArefPutEnterOp>(user)) {
+      if (putEnter->getParentOp() != targetLoop)
+        return std::nullopt;
+    } else if (auto putExit = dyn_cast<ArefPutExitOp>(user)) {
+      if (putExit->getParentOp() != targetLoop)
+        return std::nullopt;
+      if (!updateMinDonorDepth(
+              putExit.getToken().getDefiningOp<ArefPutEnterOp>(), putExit,
+              minDepth))
+        return std::nullopt;
+    } else if (auto getEnter = dyn_cast<ArefGetEnterOp>(user)) {
+      if (getEnter->getParentOp() != targetLoop)
+        return std::nullopt;
+      if (!hasPartition(getEnter))
+        return std::nullopt;
+      auto ids = getPartitionIds(getEnter);
+      if (ids.size() != 1 || !targetPartitions.contains(ids.front()))
+        return std::nullopt;
+      for (Value buf : getEnter.getBuffers()) {
+        if (!buf.hasOneUse() || !isa<LocalLoadOp>(*buf.getUsers().begin()))
+          return std::nullopt;
+      }
+      hasGetEnter = true;
+    } else if (auto getExit = dyn_cast<ArefGetExitOp>(user)) {
+      if (getExit->getParentOp() != targetLoop)
+        return std::nullopt;
+      if (!hasPartition(getExit))
+        return std::nullopt;
+      auto ids = getPartitionIds(getExit);
+      if (ids.size() != 1 || !targetPartitions.contains(ids.front()))
+        return std::nullopt;
+      auto kinds = castAsyncOpAttrs(getExit.getAsyncOps());
+      if (kinds.empty() ||
+          !llvm::all_of(kinds, [](AsyncOp k) { return k == AsyncOp::NONE; }))
+        return std::nullopt;
+      if (!updateMinDonorDepth(
+              getExit.getToken().getDefiningOp<ArefGetEnterOp>(), getExit,
+              minDepth))
+        return std::nullopt;
+      hasGetExit = true;
+    }
+  }
+  if (!hasGetEnter || !hasGetExit)
+    return std::nullopt;
+  return minDepth;
+}
+
+// Returns a conservative shared-memory capacity (bytes) for the module's target
+// architecture, leaving headroom for mbarrier/alignment overhead.
+size_t getTargetMaxSharedMemoryBytes(ModuleOp m) {
+  constexpr size_t kSafetyReserveBytes = 2048;
+  auto targetAttr = m->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName);
+  if (!targetAttr) {
+    // Unit tests without ttg.target default to Hopper/Blackwell opt-in
+    // capacity.
+    return 227 * 1024 - kSafetyReserveBytes;
+  }
+  int cc = TargetFeatures::fromModuleOp(m).getComputeCapability();
+  if (cc / 10 == 12)
+    return 99 * 1024 - kSafetyReserveBytes;
+  if (cc >= 90)
+    return 227 * 1024 - kSafetyReserveBytes;
+  return 163 * 1024 - kSafetyReserveBytes;
+}
+
+void multiBufferAref(
+    const SmallVector<std::pair<ArefCreateOp, int>> &arefDepths) {
   SmallVector<Operation *> allocsToErase;
-  for (auto arefOp : arefOps) {
+  for (auto [arefOp, targetDepth] : arefDepths) {
     SmallVector<Value> allocOps;
     SmallVector<Type> arefTypes;
 
@@ -693,12 +935,17 @@ void multiBufferAref(const SmallVector<ArefCreateOp> &arefOps, int numStages) {
       continue;
     }
 
+    int curDepth =
+        getArefDepth(cast<MemDescType>(arefOp.getOperand(0).getType()));
+    if (curDepth == targetDepth)
+      continue;
+
     OpBuilder builder(arefOp);
     for (auto opnd : arefOp.getOperands()) {
       auto oldAlloc = opnd.getDefiningOp();
       auto arefBufType = cast<MemDescType>(opnd.getType());
-      arefBufType =
-          getMultiBufferedType(getBufferViewType(arefBufType, true), numStages);
+      arefBufType = getMultiBufferedType(getBufferViewType(arefBufType, true),
+                                         targetDepth);
       Operation *newAlloc = triton::nvws::createAlloc(
           builder, oldAlloc->getLoc(), arefBufType, Value());
       allocOps.push_back(newAlloc->getResult(0));
@@ -931,18 +1178,125 @@ public:
       combineArefs(loop);
     }
 
-    SmallVector<ArefCreateOp> arefOps;
-    m.walk([&](ArefCreateOp arefOp) {
-      // Only handles arefs whose producer (a partition with PutEnter / Exit)
-      // does load from global to shared memory.
-      if (isProducerLoad(arefOp)) {
-        arefOps.push_back(arefOp);
-        // Check the operands while they still refer to their original arefs.
-        for (auto mma : getAsyncMMAv5Consumers(arefOp.getResult()))
-          promoteToAsync(mma, numStages);
+    size_t maxSmemBytes = getTargetMaxSharedMemoryBytes(m);
+    m.walk([&](triton::FuncOp funcOp) {
+      SmallVector<ArefCreateOp> tmaArefs;
+      SmallVector<ArefCreateOp> regMmaArefs;
+      DenseMap<Operation *, int> plannedDepth;
+      DenseSet<Operation *> managedAllocs;
+
+      funcOp.walk([&](ArefCreateOp arefOp) {
+        if (isProducerLoad(arefOp)) {
+          tmaArefs.push_back(arefOp);
+          plannedDepth[arefOp] = numStages;
+          for (Value opnd : arefOp.getOperands()) {
+            if (Operation *def = opnd.getDefiningOp())
+              managedAllocs.insert(def);
+          }
+          // Check the operands while they still refer to their original arefs.
+          for (auto mma : getAsyncMMAv5Consumers(arefOp.getResult()))
+            promoteToAsync(mma, numStages);
+        } else if (isProducerLocalStoreForMMA(arefOp, numStages)) {
+          regMmaArefs.push_back(arefOp);
+          plannedDepth[arefOp] = 1;
+          for (Value opnd : arefOp.getOperands()) {
+            if (Operation *def = opnd.getDefiningOp())
+              managedAllocs.insert(def);
+          }
+          for (auto mma : getAsyncMMAv5Consumers(arefOp.getResult()))
+            promoteToAsync(mma, numStages);
+        }
+      });
+
+      if (!regMmaArefs.empty()) {
+        // Compute fixed SMEM baseline from non-managed LocalAllocOps plus
+        // currently planned arefs.
+        size_t totalSmemBytes = 0;
+        funcOp.walk([&](LocalAllocOp alloc) {
+          if (managedAllocs.contains(alloc) || !alloc.isSharedMemoryAlloc())
+            return;
+          totalSmemBytes += getMemDescAllocBytes(alloc.getType());
+        });
+        for (ArefCreateOp aref : tmaArefs) {
+          if (isSharedMemoryAref(aref))
+            totalSmemBytes += getArefTotalBytes(aref, plannedDepth[aref]);
+        }
+        for (ArefCreateOp aref : regMmaArefs) {
+          totalSmemBytes += getArefTotalBytes(aref, plannedDepth[aref]);
+        }
+
+        // Collect all producer partitions for register-produced MMA operands
+        // per enclosing loop so split-subtile partitions in the same loop can
+        // pool reclaimed slots from their LocalLoad-only TMA donors.
+        DenseMap<Operation *, DenseSet<int>> loopRegProdPartitions;
+        for (ArefCreateOp regAref : regMmaArefs) {
+          auto prodPart = getSingleProducerPartition(regAref);
+          Operation *prodLoop = getSingleProducerLoop(regAref);
+          if (prodPart && prodLoop)
+            loopRegProdPartitions[prodLoop].insert(*prodPart);
+        }
+
+        // Double-buffer register-produced MMA operands (depth = 2) so the
+        // producer partition can compute step i+1 while tcgen05.mma consumes
+        // step i. When SMEM is tight, trade excess pipeline slots from
+        // LocalLoad-only TMA arefs feeding register-MMA producer partitions in
+        // the same loop before falling back to depth = 1.
+        for (ArefCreateOp regAref : regMmaArefs) {
+          size_t extraBytes =
+              getArefTotalBytes(regAref, 2) - getArefTotalBytes(regAref, 1);
+          if (totalSmemBytes + extraBytes <= maxSmemBytes) {
+            plannedDepth[regAref] = 2;
+            totalSmemBytes += extraBytes;
+            continue;
+          }
+
+          Operation *prodLoop = getSingleProducerLoop(regAref);
+          if (!prodLoop)
+            continue;
+          auto partIt = loopRegProdPartitions.find(prodLoop);
+          if (partIt == loopRegProdPartitions.end() || partIt->second.empty())
+            continue;
+
+          SmallVector<std::pair<ArefCreateOp, int>> donors;
+          for (ArefCreateOp tmaAref : tmaArefs) {
+            auto minDepth =
+                getLocalLoadOnlyTmaMinDepth(tmaAref, partIt->second, prodLoop);
+            if (minDepth && plannedDepth[tmaAref] > *minDepth) {
+              donors.push_back({tmaAref, *minDepth});
+            }
+          }
+          // Compute minimum donor reductions needed to fit double-buffering.
+          SmallVector<std::pair<ArefCreateOp, int>> trialReductions;
+          size_t reclaimed = 0;
+          for (auto [donor, minDepth] : donors) {
+            int curD = plannedDepth[donor];
+            while (curD > minDepth &&
+                   totalSmemBytes + extraBytes > maxSmemBytes + reclaimed) {
+              reclaimed += getArefTotalBytes(donor, curD) -
+                           getArefTotalBytes(donor, curD - 1);
+              --curD;
+            }
+            if (curD != plannedDepth[donor])
+              trialReductions.push_back({donor, curD});
+            if (totalSmemBytes + extraBytes <= maxSmemBytes + reclaimed)
+              break;
+          }
+          if (totalSmemBytes + extraBytes <= maxSmemBytes + reclaimed) {
+            for (auto [donor, newD] : trialReductions)
+              plannedDepth[donor] = newD;
+            plannedDepth[regAref] = 2;
+            totalSmemBytes = totalSmemBytes + extraBytes - reclaimed;
+          }
+        }
       }
+
+      SmallVector<std::pair<ArefCreateOp, int>> arefDepths;
+      for (ArefCreateOp aref : tmaArefs)
+        arefDepths.push_back({aref, plannedDepth[aref]});
+      for (ArefCreateOp aref : regMmaArefs)
+        arefDepths.push_back({aref, plannedDepth[aref]});
+      multiBufferAref(arefDepths);
     });
-    multiBufferAref(arefOps, numStages);
 
     OpPassManager pm;
     pm.addPass(createNVWSAssignStagePhase());

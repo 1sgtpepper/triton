@@ -751,3 +751,319 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     tt.return
   }
 }
+
+// -----
+
+#blocked_rmma = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_bf16 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared_fp8 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8}>
+#smem_rmma = #ttg.shared_memory
+#tmem_rmma = #ttng.tensor_memory_encoding<blockM = 128, blockN = 256, colStride = 1>
+!buf_a16 = !ttg.memdesc<1x128x64xbf16, #shared_bf16, #smem_rmma, mutable>
+!buf_b8 = !ttg.memdesc<1x64x256xf8E4M3FN, #shared_fp8, #smem_rmma, mutable>
+!buf_b16 = !ttg.memdesc<1x64x256xbf16, #shared_bf16, #smem_rmma, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // Register-produced local_store operand consumed by tc_gen5_mma in another
+  // partition is double-buffered (depth = 2) when SMEM has headroom, while
+  // TMA arefs keep full numStages (3).
+  // CHECK-LABEL: @reg_mma_operand_double_buffer
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x64xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x64x256xf8E4M3FN,
+  // CHECK: [[REGBUF:%.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x64x256xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x1xi64,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x1xi64,
+  // CHECK: ttg.local_store
+  // CHECK: ttng.fence_async_shared
+  // CHECK: ttng.arrive_barrier
+  // CHECK: ttng.tc_gen5_mma {{.*}} {is_async,
+  // CHECK: ttng.tc_gen5_commit
+  tt.func @reg_mma_operand_double_buffer(%desc_a: !tt.tensordesc<128x64xbf16, #shared_bf16>, %desc_b: !tt.tensordesc<64x256xf8E4M3FN, #shared_fp8>, %acc: !ttg.memdesc<128x256xf32, #tmem_rmma, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %alloc_a = ttg.local_alloc : () -> !buf_a16
+    %aref_a = nvws.aref.create %alloc_a : <[!buf_a16]>
+    %alloc_b8 = ttg.local_alloc : () -> !buf_b8
+    %aref_b8 = nvws.aref.create %alloc_b8 : <[!buf_b8]>
+    %alloc_b16 = ttg.local_alloc : () -> !buf_b16
+    %aref_b16 = nvws.aref.create %alloc_b16 : <[!buf_b16]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pa, %pat = nvws.aref.put.enter %aref_a {ttg.partition = array<i32: 2>} : <[!buf_a16]> -> !ttg.memdesc<128x64xbf16, #shared_bf16, #smem_rmma, mutable, 1x128x64>, !ttg.async.token
+      nvws.descriptor_load %desc_a[%c0, %i] 16384 %pa {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x64xbf16, #shared_bf16>, i32, i32, !ttg.memdesc<128x64xbf16, #shared_bf16, #smem_rmma, mutable, 1x128x64>
+      nvws.aref.put.exit %aref_a, %pat [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!buf_a16]>, !ttg.async.token
+      %pb8, %pb8t = nvws.aref.put.enter %aref_b8 {ttg.partition = array<i32: 2>} : <[!buf_b8]> -> !ttg.memdesc<64x256xf8E4M3FN, #shared_fp8, #smem_rmma, mutable, 1x64x256>, !ttg.async.token
+      nvws.descriptor_load %desc_b[%i, %c0] 16384 %pb8 {ttg.partition = array<i32: 2>} : !tt.tensordesc<64x256xf8E4M3FN, #shared_fp8>, i32, i32, !ttg.memdesc<64x256xf8E4M3FN, #shared_fp8, #smem_rmma, mutable, 1x64x256>
+      nvws.aref.put.exit %aref_b8, %pb8t [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!buf_b8]>, !ttg.async.token
+      %gb8, %gb8t = nvws.aref.get.enter %aref_b8 {ttg.partition = array<i32: 0>} : <[!buf_b8]> -> !ttg.memdesc<64x256xf8E4M3FN, #shared_fp8, #smem_rmma, 1x64x256>, !ttg.async.token
+      %ld = ttg.local_load %gb8 {ttg.partition = array<i32: 0>} : !ttg.memdesc<64x256xf8E4M3FN, #shared_fp8, #smem_rmma, 1x64x256> -> tensor<64x256xf8E4M3FN, #blocked_rmma>
+      nvws.aref.get.exit %aref_b8, %gb8t [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_b8]>, !ttg.async.token
+      %cast = tt.fp_to_fp %ld {ttg.partition = array<i32: 0>} : tensor<64x256xf8E4M3FN, #blocked_rmma> -> tensor<64x256xbf16, #blocked_rmma>
+      %pb16, %pb16t = nvws.aref.put.enter %aref_b16 {ttg.partition = array<i32: 0>} : <[!buf_b16]> -> !ttg.memdesc<64x256xbf16, #shared_bf16, #smem_rmma, mutable, 1x64x256>, !ttg.async.token
+      ttg.local_store %cast, %pb16 {ttg.partition = array<i32: 0>} : tensor<64x256xbf16, #blocked_rmma> -> !ttg.memdesc<64x256xbf16, #shared_bf16, #smem_rmma, mutable, 1x64x256>
+      nvws.aref.put.exit %aref_b16, %pb16t [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_b16]>, !ttg.async.token
+      %ga, %gat = nvws.aref.get.enter %aref_a {ttg.partition = array<i32: 1>} : <[!buf_a16]> -> !ttg.memdesc<128x64xbf16, #shared_bf16, #smem_rmma, 1x128x64>, !ttg.async.token
+      %gb16, %gb16t = nvws.aref.get.enter %aref_b16 {ttg.partition = array<i32: 1>} : <[!buf_b16]> -> !ttg.memdesc<64x256xbf16, #shared_bf16, #smem_rmma, 1x64x256>, !ttg.async.token
+      ttng.tc_gen5_mma %ga, %gb16, %acc[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xbf16, #shared_bf16, #smem_rmma, 1x128x64>, !ttg.memdesc<64x256xbf16, #shared_bf16, #smem_rmma, 1x64x256>, !ttg.memdesc<128x256xf32, #tmem_rmma, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b16, %gb16t [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_b16]>, !ttg.async.token
+      nvws.aref.get.exit %aref_a, %gat [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_a16]>, !ttg.async.token
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1, 2>}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_both = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_both = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem_both = #ttg.shared_memory
+#tmem_both = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!buf_ra = !ttg.memdesc<1x128x64xbf16, #shared_both, #smem_both, mutable>
+!buf_rb = !ttg.memdesc<1x64x128xbf16, #shared_both, #smem_both, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // When both MMA operands are register-produced local_stores (no TMA operand),
+  // both arefs are double-buffered and tc_gen5_mma is still promoted to async.
+  // CHECK-LABEL: @reg_mma_both_operands_promote_async
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x128x64xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x64x128xbf16,
+  // CHECK: ttng.tc_gen5_mma {{.*}} {is_async,
+  tt.func @reg_mma_both_operands_promote_async(%acc: !ttg.memdesc<128x128xf32, #tmem_both, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %cst_a = arith.constant dense<1.0> : tensor<128x64xbf16, #blocked_both>
+    %cst_b = arith.constant dense<1.0> : tensor<64x128xbf16, #blocked_both>
+    %alloc_a = ttg.local_alloc : () -> !buf_ra
+    %aref_a = nvws.aref.create %alloc_a : <[!buf_ra]>
+    %alloc_b = ttg.local_alloc : () -> !buf_rb
+    %aref_b = nvws.aref.create %alloc_b : <[!buf_rb]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pa, %pat = nvws.aref.put.enter %aref_a {ttg.partition = array<i32: 0>} : <[!buf_ra]> -> !ttg.memdesc<128x64xbf16, #shared_both, #smem_both, mutable, 1x128x64>, !ttg.async.token
+      ttg.local_store %cst_a, %pa {ttg.partition = array<i32: 0>} : tensor<128x64xbf16, #blocked_both> -> !ttg.memdesc<128x64xbf16, #shared_both, #smem_both, mutable, 1x128x64>
+      nvws.aref.put.exit %aref_a, %pat [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_ra]>, !ttg.async.token
+      %pb, %pbt = nvws.aref.put.enter %aref_b {ttg.partition = array<i32: 0>} : <[!buf_rb]> -> !ttg.memdesc<64x128xbf16, #shared_both, #smem_both, mutable, 1x64x128>, !ttg.async.token
+      ttg.local_store %cst_b, %pb {ttg.partition = array<i32: 0>} : tensor<64x128xbf16, #blocked_both> -> !ttg.memdesc<64x128xbf16, #shared_both, #smem_both, mutable, 1x64x128>
+      nvws.aref.put.exit %aref_b, %pbt [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_rb]>, !ttg.async.token
+      %ga, %gat = nvws.aref.get.enter %aref_a {ttg.partition = array<i32: 1>} : <[!buf_ra]> -> !ttg.memdesc<128x64xbf16, #shared_both, #smem_both, 1x128x64>, !ttg.async.token
+      %gb, %gbt = nvws.aref.get.enter %aref_b {ttg.partition = array<i32: 1>} : <[!buf_rb]> -> !ttg.memdesc<64x128xbf16, #shared_both, #smem_both, 1x64x128>, !ttg.async.token
+      ttng.tc_gen5_mma %ga, %gb, %acc[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xbf16, #shared_both, #smem_both, 1x128x64>, !ttg.memdesc<64x128xbf16, #shared_both, #smem_both, 1x64x128>, !ttg.memdesc<128x128xf32, #tmem_both, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b, %gbt [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_rb]>, !ttg.async.token
+      nvws.aref.get.exit %aref_a, %gat [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_ra]>, !ttg.async.token
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1>}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_tight = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_t16 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared_t8 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8}>
+#smem_tight = #ttg.shared_memory
+#tmem_tight = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!buf_ta = !ttg.memdesc<1x128x128xbf16, #shared_t16, #smem_tight, mutable>
+!buf_tb8 = !ttg.memdesc<1x128x256xf8E4M3FN, #shared_t8, #smem_tight, mutable>
+!buf_tb16 = !ttg.memdesc<1x128x128xbf16, #shared_t16, #smem_tight, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // When double-buffering the register-produced MMA operand would exceed SMEM
+  // capacity (96 + 96 + 64 = 256 KiB > 227 KiB), step down a LocalLoad-only TMA
+  // donor feeding the same producer partition (3 -> 2, reclaiming 32 KiB) so
+  // the register MMA operand double-buffers within 224 KiB.
+  // CHECK-LABEL: @reg_mma_tight_smem_donor_stepdown
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x128x256xf8E4M3FN,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x128x128xbf16,
+  // CHECK: ttng.tc_gen5_mma {{.*}} {is_async,
+  tt.func @reg_mma_tight_smem_donor_stepdown(%desc_a: !tt.tensordesc<128x128xbf16, #shared_t16>, %desc_b: !tt.tensordesc<128x256xf8E4M3FN, #shared_t8>, %acc: !ttg.memdesc<128x128xf32, #tmem_tight, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %cst_b16 = arith.constant dense<1.0> : tensor<128x128xbf16, #blocked_tight>
+    %alloc_a = ttg.local_alloc : () -> !buf_ta
+    %aref_a = nvws.aref.create %alloc_a : <[!buf_ta]>
+    %alloc_b8 = ttg.local_alloc : () -> !buf_tb8
+    %aref_b8 = nvws.aref.create %alloc_b8 : <[!buf_tb8]>
+    %alloc_b16 = ttg.local_alloc : () -> !buf_tb16
+    %aref_b16 = nvws.aref.create %alloc_b16 : <[!buf_tb16]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pa, %pat = nvws.aref.put.enter %aref_a {ttg.partition = array<i32: 2>} : <[!buf_ta]> -> !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, mutable, 1x128x128>, !ttg.async.token
+      nvws.descriptor_load %desc_a[%c0, %i] 32768 %pa {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x128xbf16, #shared_t16>, i32, i32, !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, mutable, 1x128x128>
+      nvws.aref.put.exit %aref_a, %pat [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!buf_ta]>, !ttg.async.token
+      %pb8, %pb8t = nvws.aref.put.enter %aref_b8 {ttg.partition = array<i32: 2>} : <[!buf_tb8]> -> !ttg.memdesc<128x256xf8E4M3FN, #shared_t8, #smem_tight, mutable, 1x128x256>, !ttg.async.token
+      nvws.descriptor_load %desc_b[%i, %c0] 32768 %pb8 {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x256xf8E4M3FN, #shared_t8>, i32, i32, !ttg.memdesc<128x256xf8E4M3FN, #shared_t8, #smem_tight, mutable, 1x128x256>
+      nvws.aref.put.exit %aref_b8, %pb8t [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!buf_tb8]>, !ttg.async.token
+      %gb8, %gb8t = nvws.aref.get.enter %aref_b8 {ttg.partition = array<i32: 0>} : <[!buf_tb8]> -> !ttg.memdesc<128x256xf8E4M3FN, #shared_t8, #smem_tight, 1x128x256>, !ttg.async.token
+      %ld = ttg.local_load %gb8 {ttg.partition = array<i32: 0>} : !ttg.memdesc<128x256xf8E4M3FN, #shared_t8, #smem_tight, 1x128x256> -> tensor<128x256xf8E4M3FN, #blocked_tight>
+      nvws.aref.get.exit %aref_b8, %gb8t [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_tb8]>, !ttg.async.token
+      "use_ld"(%ld) {ttg.partition = array<i32: 0>} : (tensor<128x256xf8E4M3FN, #blocked_tight>) -> ()
+      %pb16, %pb16t = nvws.aref.put.enter %aref_b16 {ttg.partition = array<i32: 0>} : <[!buf_tb16]> -> !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, mutable, 1x128x128>, !ttg.async.token
+      ttg.local_store %cst_b16, %pb16 {ttg.partition = array<i32: 0>} : tensor<128x128xbf16, #blocked_tight> -> !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, mutable, 1x128x128>
+      nvws.aref.put.exit %aref_b16, %pb16t [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_tb16]>, !ttg.async.token
+      %ga, %gat = nvws.aref.get.enter %aref_a {ttg.partition = array<i32: 1>} : <[!buf_ta]> -> !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, 1x128x128>, !ttg.async.token
+      %gb16, %gb16t = nvws.aref.get.enter %aref_b16 {ttg.partition = array<i32: 1>} : <[!buf_tb16]> -> !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, 1x128x128>, !ttg.async.token
+      ttng.tc_gen5_mma %ga, %gb16, %acc[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, 1x128x128>, !ttg.memdesc<128x128xbf16, #shared_t16, #smem_tight, 1x128x128>, !ttg.memdesc<128x128xf32, #tmem_tight, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b16, %gb16t [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_tb16]>, !ttg.async.token
+      nvws.aref.get.exit %aref_a, %gat [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_ta]>, !ttg.async.token
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1, 2>}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_fb = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_fb = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem_fb = #ttg.shared_memory
+#tmem_fb = #ttng.tensor_memory_encoding<blockM = 128, blockN = 256, colStride = 1>
+!buf_fba = !ttg.memdesc<1x128x128xbf16, #shared_fb, #smem_fb, mutable>
+!buf_fbb = !ttg.memdesc<1x128x256xbf16, #shared_fb, #smem_fb, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // With 96 KiB TMA A + 64 KiB fixed scratch + 64 KiB register B = 224 KiB and
+  // no LocalLoad-only donor, doubling B would require 288 KiB > 227 KiB, so B
+  // safely falls back to depth = 1.
+  // CHECK-LABEL: @reg_mma_smem_budget_fallback
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<128x256xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x128x256xbf16,
+  tt.func @reg_mma_smem_budget_fallback(%desc_a: !tt.tensordesc<128x128xbf16, #shared_fb>, %acc: !ttg.memdesc<128x256xf32, #tmem_fb, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %cst_b = arith.constant dense<1.0> : tensor<128x256xbf16, #blocked_fb>
+    %scratch = ttg.local_alloc : () -> !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, mutable>
+    %alloc_a = ttg.local_alloc : () -> !buf_fba
+    %aref_a = nvws.aref.create %alloc_a : <[!buf_fba]>
+    %alloc_b = ttg.local_alloc : () -> !buf_fbb
+    %aref_b = nvws.aref.create %alloc_b : <[!buf_fbb]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pa, %pat = nvws.aref.put.enter %aref_a {ttg.partition = array<i32: 2>} : <[!buf_fba]> -> !ttg.memdesc<128x128xbf16, #shared_fb, #smem_fb, mutable, 1x128x128>, !ttg.async.token
+      nvws.descriptor_load %desc_a[%c0, %i] 32768 %pa {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x128xbf16, #shared_fb>, i32, i32, !ttg.memdesc<128x128xbf16, #shared_fb, #smem_fb, mutable, 1x128x128>
+      nvws.aref.put.exit %aref_a, %pat [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!buf_fba]>, !ttg.async.token
+      %pb, %pbt = nvws.aref.put.enter %aref_b {ttg.partition = array<i32: 0>} : <[!buf_fbb]> -> !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, mutable, 1x128x256>, !ttg.async.token
+      ttg.local_store %cst_b, %pb {ttg.partition = array<i32: 0>} : tensor<128x256xbf16, #blocked_fb> -> !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, mutable, 1x128x256>
+      nvws.aref.put.exit %aref_b, %pbt [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_fbb]>, !ttg.async.token
+      %ga, %gat = nvws.aref.get.enter %aref_a {ttg.partition = array<i32: 1>} : <[!buf_fba]> -> !ttg.memdesc<128x128xbf16, #shared_fb, #smem_fb, 1x128x128>, !ttg.async.token
+      %gb, %gbt = nvws.aref.get.enter %aref_b {ttg.partition = array<i32: 1>} : <[!buf_fbb]> -> !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, 1x128x256>, !ttg.async.token
+      ttng.tc_gen5_mma %ga, %gb, %acc[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x128xbf16, #shared_fb, #smem_fb, 1x128x128>, !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, 1x128x256>, !ttg.memdesc<128x256xf32, #tmem_fb, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b, %gbt [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_fbb]>, !ttg.async.token
+      nvws.aref.get.exit %aref_a, %gat [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_fba]>, !ttg.async.token
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1, 2>}
+    ttg.local_dealloc %scratch : !ttg.memdesc<128x256xbf16, #shared_fb, #smem_fb, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_neg = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_neg = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem_neg = #ttg.shared_memory
+#tmem_neg = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!buf_neg = !ttg.memdesc<1x64x64xbf16, #shared_neg, #smem_neg, mutable>
+!buf_neg_a = !ttg.memdesc<1x128x64xbf16, #shared_neg, #smem_neg, mutable>
+!buf_neg_b = !ttg.memdesc<1x64x128xbf16, #shared_neg, #smem_neg, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // Non-MMA local_store -> local_load arefs stay single-buffered.
+  // CHECK-LABEL: @reg_non_mma_stays_single_buffered
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16,
+  tt.func @reg_non_mma_stays_single_buffered(%n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %cst = arith.constant dense<1.0> : tensor<64x64xbf16, #blocked_neg>
+    %alloc = ttg.local_alloc : () -> !buf_neg
+    %aref = nvws.aref.create %alloc : <[!buf_neg]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pb, %pt = nvws.aref.put.enter %aref {ttg.partition = array<i32: 0>} : <[!buf_neg]> -> !ttg.memdesc<64x64xbf16, #shared_neg, #smem_neg, mutable, 1x64x64>, !ttg.async.token
+      ttg.local_store %cst, %pb {ttg.partition = array<i32: 0>} : tensor<64x64xbf16, #blocked_neg> -> !ttg.memdesc<64x64xbf16, #shared_neg, #smem_neg, mutable, 1x64x64>
+      nvws.aref.put.exit %aref, %pt [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_neg]>, !ttg.async.token
+      %gb, %gt = nvws.aref.get.enter %aref {ttg.partition = array<i32: 1>} : <[!buf_neg]> -> !ttg.memdesc<64x64xbf16, #shared_neg, #smem_neg, 1x64x64>, !ttg.async.token
+      %ld = ttg.local_load %gb {ttg.partition = array<i32: 1>} : !ttg.memdesc<64x64xbf16, #shared_neg, #smem_neg, 1x64x64> -> tensor<64x64xbf16, #blocked_neg>
+      nvws.aref.get.exit %aref, %gt [#nvws.async_op<none>] {ttg.partition = array<i32: 1>} : <[!buf_neg]>, !ttg.async.token
+      "use_val"(%ld) {ttg.partition = array<i32: 1>} : (tensor<64x64xbf16, #blocked_neg>) -> ()
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1>}
+    tt.return
+  }
+
+  // Register-produced MMA operand inside a num_stages = 1 loop stays
+  // single-buffered and does not promote tc_gen5_mma to async.
+  // CHECK-LABEL: @reg_mma_num_stages_one_stays_single_buffered
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x64x128xbf16,
+  // CHECK: ttng.tc_gen5_mma
+  // CHECK-NOT: is_async
+  // CHECK: ttng.tc_gen5_commit
+  tt.func @reg_mma_num_stages_one_stays_single_buffered(%a: !ttg.memdesc<128x64xbf16, #shared_neg, #smem_neg>, %acc: !ttg.memdesc<128x128xf32, #tmem_neg, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %cst_b = arith.constant dense<1.0> : tensor<64x128xbf16, #blocked_neg>
+    %alloc_b = ttg.local_alloc : () -> !buf_neg_b
+    %aref_b = nvws.aref.create %alloc_b : <[!buf_neg_b]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pb, %pbt = nvws.aref.put.enter %aref_b {ttg.partition = array<i32: 0>} : <[!buf_neg_b]> -> !ttg.memdesc<64x128xbf16, #shared_neg, #smem_neg, mutable, 1x64x128>, !ttg.async.token
+      ttg.local_store %cst_b, %pb {ttg.partition = array<i32: 0>} : tensor<64x128xbf16, #blocked_neg> -> !ttg.memdesc<64x128xbf16, #shared_neg, #smem_neg, mutable, 1x64x128>
+      nvws.aref.put.exit %aref_b, %pbt [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!buf_neg_b]>, !ttg.async.token
+      %gb, %gbt = nvws.aref.get.enter %aref_b {ttg.partition = array<i32: 1>} : <[!buf_neg_b]> -> !ttg.memdesc<64x128xbf16, #shared_neg, #smem_neg, 1x64x128>, !ttg.async.token
+      ttng.tc_gen5_mma %a, %gb, %acc[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xbf16, #shared_neg, #smem_neg>, !ttg.memdesc<64x128xbf16, #shared_neg, #smem_neg, 1x64x128>, !ttg.memdesc<128x128xf32, #tmem_neg, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b, %gbt [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!buf_neg_b]>, !ttg.async.token
+    } {tt.num_stages = 1 : i32, tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1>}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_cs = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared16_cs = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared8_cs = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8}>
+#smem_cs = #ttg.shared_memory
+#tmem_cs = #ttng.tensor_memory_encoding<blockM = 64, blockN = 256, colStride = 1>
+!buf_cs_a = !ttg.memdesc<1x64x128xbf16, #shared16_cs, #smem_cs, mutable>
+!buf_cs_b8 = !ttg.memdesc<1x128x256xf8E4M3FN, #shared8_cs, #smem_cs, mutable>
+!buf_cs_b16 = !ttg.memdesc<1x128x256xbf16, #shared16_cs, #smem_cs, mutable>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // At num-stages=3: A (3*16 KiB) + B_fp8 (3*32 KiB) + B_bf16 (1*64 KiB) = 208 KiB.
+  // Double-buffering B_bf16 (+64 KiB -> 272 KiB > 225 KiB) would require
+  // stepping B_fp8 all the way down from 3 to 1 (-64 KiB). Because B_fp8's
+  // get.enter (loop.stage = 0) and get.exit (loop.stage = 1) span 1 stage
+  // (minDepth = 2), stepping B_fp8 below depth 2 would deadlock after
+  // pipelining. Keep B_fp8 at depth 3 and leave B_bf16 at depth 1.
+  // CHECK-LABEL: @reg_mma_donor_cross_stage_not_stepped_down
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x64x128xbf16,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x256xf8E4M3FN,
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x128x256xbf16,
+  tt.func @reg_mma_donor_cross_stage_not_stepped_down(%desc_a: !tt.tensordesc<64x128xbf16, #shared16_cs>, %desc_b: !tt.tensordesc<128x256xf8E4M3FN, #shared8_cs>, %acc: !ttg.memdesc<64x256xf32, #tmem_cs, #ttng.tensor_memory, mutable>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %alloc_a = ttg.local_alloc : () -> !buf_cs_a
+    %aref_a = nvws.aref.create %alloc_a : <[!buf_cs_a]>
+    %alloc_b8 = ttg.local_alloc : () -> !buf_cs_b8
+    %aref_b8 = nvws.aref.create %alloc_b8 : <[!buf_cs_b8]>
+    %alloc_b16 = ttg.local_alloc : () -> !buf_cs_b16
+    %aref_b16 = nvws.aref.create %alloc_b16 : <[!buf_cs_b16]>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %pa, %pat = nvws.aref.put.enter %aref_a {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : <[!buf_cs_a]> -> !ttg.memdesc<64x128xbf16, #shared16_cs, #smem_cs, mutable, 1x64x128>, !ttg.async.token
+      nvws.descriptor_load %desc_a[%c0, %i] 16384 %pa {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !tt.tensordesc<64x128xbf16, #shared16_cs>, i32, i32, !ttg.memdesc<64x128xbf16, #shared16_cs, #smem_cs, mutable, 1x64x128>
+      nvws.aref.put.exit %aref_a, %pat [#nvws.async_op<tma_load>] {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : <[!buf_cs_a]>, !ttg.async.token
+
+      %pb8, %pb8t = nvws.aref.put.enter %aref_b8 {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : <[!buf_cs_b8]> -> !ttg.memdesc<128x256xf8E4M3FN, #shared8_cs, #smem_cs, mutable, 1x128x256>, !ttg.async.token
+      nvws.descriptor_load %desc_b[%i, %c0] 32768 %pb8 {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !tt.tensordesc<128x256xf8E4M3FN, #shared8_cs>, i32, i32, !ttg.memdesc<128x256xf8E4M3FN, #shared8_cs, #smem_cs, mutable, 1x128x256>
+      nvws.aref.put.exit %aref_b8, %pb8t [#nvws.async_op<tma_load>] {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : <[!buf_cs_b8]>, !ttg.async.token
+
+      %gb8, %gb8t = nvws.aref.get.enter %aref_b8 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>} : <[!buf_cs_b8]> -> !ttg.memdesc<128x256xf8E4M3FN, #shared8_cs, #smem_cs, 1x128x256>, !ttg.async.token
+      %ld = ttg.local_load %gb8 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>} : !ttg.memdesc<128x256xf8E4M3FN, #shared8_cs, #smem_cs, 1x128x256> -> tensor<128x256xf8E4M3FN, #blocked_cs>
+      nvws.aref.get.exit %aref_b8, %gb8t [#nvws.async_op<none>] {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!buf_cs_b8]>, !ttg.async.token
+
+      %cast = tt.fp_to_fp %ld {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : tensor<128x256xf8E4M3FN, #blocked_cs> -> tensor<128x256xbf16, #blocked_cs>
+      %pb16, %pb16t = nvws.aref.put.enter %aref_b16 {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!buf_cs_b16]> -> !ttg.memdesc<128x256xbf16, #shared16_cs, #smem_cs, mutable, 1x128x256>, !ttg.async.token
+      ttg.local_store %cast, %pb16 {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : tensor<128x256xbf16, #blocked_cs> -> !ttg.memdesc<128x256xbf16, #shared16_cs, #smem_cs, mutable, 1x128x256>
+      nvws.aref.put.exit %aref_b16, %pb16t [#nvws.async_op<none>] {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!buf_cs_b16]>, !ttg.async.token
+
+      %ga, %gat = nvws.aref.get.enter %aref_a {loop.cluster = 3 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : <[!buf_cs_a]> -> !ttg.memdesc<64x128xbf16, #shared16_cs, #smem_cs, 1x64x128>, !ttg.async.token
+      %gb16, %gb16t = nvws.aref.get.enter %aref_b16 {loop.cluster = 3 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : <[!buf_cs_b16]> -> !ttg.memdesc<128x256xbf16, #shared16_cs, #smem_cs, 1x128x256>, !ttg.async.token
+      ttng.tc_gen5_mma %ga, %gb16, %acc[], %true, %true {loop.cluster = 3 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !ttg.memdesc<64x128xbf16, #shared16_cs, #smem_cs, 1x64x128>, !ttg.memdesc<128x256xbf16, #shared16_cs, #smem_cs, 1x128x256>, !ttg.memdesc<64x256xf32, #tmem_cs, #ttng.tensor_memory, mutable>
+      nvws.aref.get.exit %aref_b16, %gb16t [#nvws.async_op<tc5mma>] {loop.cluster = 3 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : <[!buf_cs_b16]>, !ttg.async.token
+      nvws.aref.get.exit %aref_a, %gat [#nvws.async_op<tc5mma>] {loop.cluster = 3 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : <[!buf_cs_a]>, !ttg.async.token
+    } {tt.num_stages = 3 : i32, tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1, 2>}
+    tt.return
+  }
+}
