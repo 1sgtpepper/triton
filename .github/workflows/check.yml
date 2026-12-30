@@ -15,6 +15,7 @@ jobs:
           persist-credentials: false
       - run: |
           set -eu
+          python3 --version
           sha256sum -c <<'HASHES'
           c32250efdb541a10267369fe30a85e4668c1177b7c28e06a727dd835e3f07861  python/triton/runtime/autotuner.py
           HASHES
