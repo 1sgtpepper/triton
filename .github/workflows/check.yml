@@ -1,0 +1,40 @@
+name: Isolated runtime contracts
+on:
+  push:
+    branches: [verify-runtime-7b35-95d5]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == '1sgtpepper/triton'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -eu
+          sha256sum -c <<'HASHES'
+          c32250efdb541a10267369fe30a85e4668c1177b7c28e06a727dd835e3f07861  python/triton/runtime/autotuner.py
+          HASHES
+          python3 - <<'PY'
+          from types import SimpleNamespace as NS
+          import ast,inspect
+          from pathlib import Path
+          s=Path('python/triton/runtime/autotuner.py').read_text()
+          cls=next(n for n in ast.parse(s).body if isinstance(n,ast.ClassDef) and n.name=='Autotuner')
+          knobs=NS(autotuning=NS(cache=False,print=False),runtime=NS(interpret=False))
+          exec('from __future__ import annotations\n'+'\n'.join(ast.unparse(f) for f in cls.body if isinstance(f,ast.FunctionDef) and f.name in ['run','__init__']))
+          fn=NS(fn=lambda:None,run=lambda *args,**kwargs:kwargs['BLOCK'])
+          a=NS()
+          cfg=[NS(all_kwargs=lambda i=i:{'BLOCK':i},pre_hook=None) for i in (16,32)]
+          __init__(a,fn,['x','n','y'],cfg,['n'],None,None)
+          a.cache={(7,'f16','f32'):cfg[0],(7,'f32','f16'):cfg[1]}
+          x,y=NS(dtype='f16'),NS(dtype='f32')
+          for i in range(4):
+           assert run(a,x,7,y=y,grid=NS(dtype='unused'))==16
+           assert run(a,y,n=7,xtra=0,**{'y':x})==32
+           assert a.nargs is None and len(a.cache)==2
+          print('cached configurations, ordering and non-kernel kwargs passed')
+          PY
